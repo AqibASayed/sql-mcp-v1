@@ -1,0 +1,11 @@
+# Virtual environment folder
+.venv/
+
+# Environment variables
+.env
+
+# Python cache & compiled files
+__pycache__
+
+# IDE junk
+.vscode
