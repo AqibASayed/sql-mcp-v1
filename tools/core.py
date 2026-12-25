@@ -1,14 +1,55 @@
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 from common import response_helpers as r
-import sql_validator as qs
+from tools import sql_validator as qs
 
 logger = logging.getLogger(__name__)
+
+INVALID_OBJECT = re.compile(r"Invalid object name '[^']*(?:\.([A-Za-z0-9_$#]+))?'", re.IGNORECASE)
+MISSING_SCHEMA = re.compile(r"Qualify the identifier '([A-Za-z0-9_$#]+)'", re.IGNORECASE)
 
 
 def resolve_conn(connectionObj: Optional[Any] = None, connectionName: Optional[Any] = None) -> Optional[Any]:
     return connectionObj if connectionObj is not None else connectionName
+
+
+def extract_missing_tables(errorText: str) -> List[str]:
+    candidates: List[str] = []
+    matchObj = INVALID_OBJECT.search(errorText)
+    if matchObj:
+        candidates.append(matchObj.group(1))
+    else:
+        matchObj = MISSING_SCHEMA.search(errorText)
+        if matchObj:
+            candidates.append(matchObj.group(1))
+    return [candItem for candItem in candidates if candItem]
+
+
+def suggest_tables(conn: Any, missingTables: List[str]) -> List[str]:
+    try:
+        realTables = qs.execute_query(
+            """
+                SELECT TABLE_NAME
+                FROM INFORMATION_SCHEMA.TABLES
+                WHERE TABLE_TYPE IN ('BASE TABLE', 'VIEW') 
+            """,
+            conn
+        )
+    except Exception:
+        return []
+
+    realNamesList = [str(rowItem.get("TABLE_NAME", "")) for rowItem in realTables]
+    suggestionsList: List[str] = []
+    for missingItem in missingTables:
+        needle = missingItem.lower()
+        stem = needle[:-1] if needle.endswith("s") else needle
+        matches = [realName for realName in realNamesList if needle in realName.lower()]
+        if not matches:
+            matches = [realName for realName in realNamesList if stem and stem in realName.lower()]
+        suggestionsList.extend(sorted(matches)[:5])
+    return list(dict.fromkeys(suggestionsList))
 
 
 # Tool : Test connection
@@ -37,7 +78,10 @@ def list_tables(connectionObj: Optional[Any] = None, **extraArgs: Any) -> Dict[s
                 t.TABLE_TYPE,
                 ISNULL(ep.value, '') AS TABLE_DESCRIPTION
             FROM INFORMATION_SCHEMA.TABLES t
-            LEFT JOIN sys.tables st ON st.[name] = t.TABLE_NAME
+            LEFT JOIN sys.objects st 
+                ON st.[name] = t.TABLE_NAME 
+                AND SCHEMA_NAME(st.schema_id) = t.TABLE_SCHEMA 
+                AND st.type IN ('U','V')
             LEFT JOIN sys.extended_properties ep
                 ON ep.major_id = st.object_id
                 AND ep.minor_id = 0
@@ -136,7 +180,7 @@ def get_table_information(connectionObj: Optional[Any] = None, tableNames: Any =
                 ISNULL(cc.definition, '') AS COMPUTED_DEFINITION,
                 ISNULL(ep.value, '') AS COLUMN_DESCRIPTION
             FROM INFORMATION_SCHEMA.COLUMNS c
-            INNER JOIN sys.tables st ON st.name = c.TABLE_NAME AND SCHEMA_NAME(st.schema_id) = c.TABLE_SCHEMA
+            INNER JOIN sys.objects st ON st.[name] = c.TABLE_NAME AND SCHEMA_NAME(st.schema_id) = c.TABLE_SCHEMA AND st.type IN ('U','V')
             INNER JOIN sys.columns sc ON sc.object_id = st.object_id AND sc.name = c.COLUMN_NAME
             LEFT JOIN sys.computed_columns cc ON cc.object_id = st.object_id AND cc.name = c.COLUMN_NAME
             LEFT JOIN sys.extended_properties ep ON ep.major_id = st.object_id AND ep.minor_id = sc.column_id AND ep.name = 'MS_Description'
@@ -303,6 +347,37 @@ def get_table_information(connectionObj: Optional[Any] = None, tableNames: Any =
     except Exception as errorObj:
         logger.exception("Error getting table details: tableNames=%s", tableNames)
         return r.errorResponse(f"Error getting table details: {errorObj}")
+
+
+# Tool: Execute a read-Only custom query 
+def execute_query(connectionObj: Optional[Any] = None, query: str = "", **extraArgs: Any) -> Dict[str, Any]:
+    conn = resolve_conn(connectionObj, extraArgs.get("connectionName"))
+    if not isinstance(query, str) or not query.strip():
+        return r.errorResponse("A SQL query is required")
+    try:
+        rowList = qs.execute_query(query, conn)
+        return r.okResponse(
+            {
+                "rowCount": len(rowList),
+                "rows": rowList
+            }
+        )
+    except ValueError as errObj:
+        logger.warning("Query rejected by validator: %s", errObj)
+        return r.errorResponse(f"QUERY_REJECTED: {errObj}")
+    except Exception as err:
+        errText = str(err)
+        missingTables = extract_missing_tables(errText)
+        if missingTables:
+            suggestionsList = suggest_tables(conn, missingTables)
+            suggestionText = f" | suggested tables: {', '.join(suggestionsList)}" if suggestionsList else ""
+            logger.warning("Query failed on missing table(s) %s: %s", missingTables, errObj)
+            return r.errorResponse(
+                f"TABLE_NOT_FOUND: the query references a table that does not exists in this database. "
+                f"Rewrite the query with the real table names, then retry. {suggestionText}"
+            )
+        logger.exception("Query execution failed: %s", err)
+        return r.errorResponse(f"QUERY_EXECUTION_FAILED: {errText}")
 
 
 # Tool: Get stored procedure definition
