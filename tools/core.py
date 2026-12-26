@@ -421,3 +421,108 @@ def get_stored_procedure(connectionObj: Optional[Any] = None, schemaName: str = 
     except Exception as errorObj:
         logger.exception("Error getting stored procedure: %s.%s", cleanSchema, cleanProcedure)
         return r.errorResponse(f"Error getting stored procedure definition: {errorObj}")
+
+
+# Tool: Compact overview of the whole database schema
+def get_database_schema(connectionObj: Optional[Any] = None, **extraArgs: Any) -> Dict[str, Any]:
+    conn = resolve_conn(connectionObj, extraArgs.get("connectionName"))
+    try:
+        rowList = qs.execute_query(
+            """
+            SELECT 
+                c.TABLE_SCHEMA,
+                c.TABLE_NAME,
+                t.TABLE_TYPE,
+                c.COLUMN_NAME,
+                c.ORDINAL_POSITION,
+                CASE
+                    WHEN c.DATA_TYPE IN ('VARCHAR', 'NVARCHAR', 'CHAR', 'NCHAR') 
+                    THEN c.DATA_TYPE + '(' +
+                        CASE WHEN c.CHARACTER_MAXIMUM_LENGTH = -1 THEN 'MAX'
+                             ELSE CAST(c.CHARACTER_MAXIMUM_LENGTH AS VARCHAR(10)) END + ')'
+                    WHEN c.DATA_TYPE IN ('DECIMAL', 'NUMERIC')
+                    THEN c.DATA_TYPE + '(' + CAST(c.NUMERIC_PRECISION AS VARCHAR(3)) + ',' + CAST(c.NUMERIC_SCALE AS VARCHAR(3)) + ')'
+                    WHEN c.DATA_TYPE IN ('FLOAT', 'REAL') AND c.NUMERIC_PRECISION IS NOT NULL
+                    THEN c.DATA_TYPE + '(' + CAST(c.NUMERIC_PRECISION AS VARCHAR(3)) + ')'
+                    ELSE c.DATA_TYPE
+                END AS FULL_DATA_TYPE,
+                c.IS_NULLABLE,
+                CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 1 ELSE 0 END AS IS_PRIMARY_KEY,
+                fk.REFERENCED_TABLE_SCHEMA,
+                fk.REFERENCED_TABLE_NAME,
+                fk.REFERENCED_COLUMN_NAME
+            FROM INFORMATION_SCHEMA.COLUMNS c
+            INNER JOIN INFORMATION_SCHEMA.TABLES t
+                ON t.TABLE_SCHEMA = c.TABLE_SCHEMA
+                AND t.TABLE_NAME = c.TABLE_SCHEMA
+                AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')
+            LEFT JOIN (
+                SELECT kcu.TABLE_SCHEMA, kcu.TABLE_NAME, kcu.COLUMN_NAME
+                FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
+                JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
+                    ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
+                    AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA
+                    AND tc.TABLE_NAME = kcu.TABLE_NAME
+                WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
+            ) pk
+                ON pk.TABLE_SCHEMA = c.TABLE_SCHEMA
+                AND pk.TABLE_NAME = c.TABLE_NAME
+                AND pk.COLUMN_NAME = c.COLUMN_NAME
+            LEFT JOIN (
+                SELECT
+                    SCHEMA_NAME(pt.schema_id) AS TABLE_SCHEMA,
+                    pt.[name] AS TABLE_NAME,
+                    COL_NAME(fkc.parent_object_id, fkc.parent_column_id) AS COLUMN_NAME,
+                    SCHEMA_NAME(ro.schema_id) AS REFERENCED_TABLE_SCHEMA,
+                    ro.[name] AS REFERENCED_TABLE_NAME,
+                    COL_NAME(fkc.referenced_object_id, fkc.referenced_column_id) AS REFERENCED_COLUMN_NAME
+                FROM sys.foreign_keys fk
+                INNER JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
+                INNER JOIN sys.tables pt ON fkc.parent_object_id = pt.object_id
+                INNER JOIN sys.tables ro ON fkc.referenced_object_id = ro.object_id 
+            ) fk
+                ON fk.TABLE_SCHEMA = c.TABLE_SCHEMA
+                AND fk.TABLE_NAME = c.TABLE_NAME
+                AND fk.COLUMN_NAME = c.COLUMN_NAME
+            ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION
+            """,
+            conn,
+        )
+
+        schemaTables: Dict[str, Dict[str, Any]] = {}
+        for rowItem in rowList:
+            tableKey = f"{rowList.get('TABLE_SCHEMA', '')}.{rowItem.get('TABLE_NAME', '')}"
+            tableEntry = schemaTables.setdefault(
+                tableKey,
+                {
+                    "type": rowItem.get("TABLE_TYPE", ""),
+                    "column": [],
+                },
+            )
+            tableEntry["columns"].append(
+                {
+                    "name": rowItem.get("COLUMN_NAME"),
+                    "type": rowItem.get("FULL_DATA_TYPE"),
+                    "nullable": rowItem.get("IS_NULLABLE") == "YES",
+                    "isPrimaryKey": bool(rowItem.get("IS_PRIMARY_KEY")),
+                    "references": (
+                        {
+                            "table": f"{rowItem.get('REFERENCED_TABLE_SCHEMA')}.{rowItem.get('REFERENCED_TABLE_NAME')}",
+                            "column": rowItem.get("REFERENCED_COLUMN_NAME"),
+                        }
+                        if rowItem.get("REFERENCED_TABLE_NAME")
+                        else None
+                    ),
+                }
+            )
+
+        return r.okResponse(
+            {
+                "tableCount": len(schemaTables),
+                "tables": schemaTables,
+            }
+        )
+    
+    except Exception as err:
+        logger.exception("Error building database schema overview: %s", err)
+        return r.errorResponse(f"Error building database schema overview: {err}")

@@ -8,9 +8,28 @@ import os
 
 
 mcp = MCPServer(
-    name="KONG-SQL-MCP",
-    title="SQL SERVER",
-    description="MCP tools for database analysis",
+    name="mssql_server_mcp",
+    title="Microsoft SQL Server KONG-MCP",
+    description="Microsoft SQL Server MCP tools for database analysis",
+    instructions=(
+        """
+        Mandatory workFlow to answer any question about data:
+        1) mssql_test_connection to verify connectivity.
+        2) ALWAYS fetch schema BEFORE writing any SQL: call
+        mssql_get_database_schema for a compact overview of all tables and
+        columns (or mssql_list_tables + mssql_get_table_information for specific tables).
+        Never guess table or column names.
+        3) Build the SELECT strictly from the real table and column names
+        returned by the schema tools, using the reported foreign keys to join tables.
+        4) mssql_execute_query to run the generated SELECT. If it is rejected with
+        TABLE_NOT_FOUND, re-read the schema overview and rewrite the query using the 
+        suggested table names, then retry.
+        5) When a question depends on the internal business logic of a stored procedure
+        call mssql_get_stored_procedure with the schema and procedure name to read it's definition.
+        Only read-only SELECT queries are permitted in mssql_execute_query, no stored procedures
+        can be invoked directly.
+        """
+    )
 )
 
 def payload(result: Dict[str, Any]) -> str:
@@ -36,6 +55,10 @@ def mssql_get_stored_procedure(procedure_name: str, schema: str = "dbo") -> str:
 @mcp.tool()
 def mssql_execute_query(query: str) -> str:
     return payload(core.execute_query(query=query))
+
+@mcp.tool()
+def mssql_get_database_schema() -> str:
+    return payload(core.get_database_schema())
 
 
 
