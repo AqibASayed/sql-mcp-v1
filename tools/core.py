@@ -3,7 +3,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from common import response_helpers as r
-from tools import sql_validator as qs
+from common import sql_validator as qs
 
 logger = logging.getLogger(__name__)
 
@@ -454,7 +454,7 @@ def get_database_schema(connectionObj: Optional[Any] = None, **extraArgs: Any) -
             FROM INFORMATION_SCHEMA.COLUMNS c
             INNER JOIN INFORMATION_SCHEMA.TABLES t
                 ON t.TABLE_SCHEMA = c.TABLE_SCHEMA
-                AND t.TABLE_NAME = c.TABLE_SCHEMA
+                AND t.TABLE_NAME = c.TABLE_NAME
                 AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')
             LEFT JOIN (
                 SELECT kcu.TABLE_SCHEMA, kcu.TABLE_NAME, kcu.COLUMN_NAME
